@@ -1,3 +1,5 @@
+import errno
+import json
 import socket
 import subprocess
 import sys
@@ -334,3 +336,97 @@ def test_gemini_json_adapter():
 def test_unsupported_adapter_rejected():
     with pytest.raises(ProviderError, match="supported format"):
         CommandConfig((sys.executable, "-c", "pass"), True, adapter="unsupported-adapter")
+
+
+def test_agy_json_adapter():
+    agy_payload = {
+        "conversation_id": "uuid-agy-1",
+        "status": "SUCCESS",
+        "response": "Agy generated text",
+        "duration_seconds": 1.25,
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "thinking_tokens": 5,
+            "cache_read_tokens": 2,
+            "total_tokens": 37,
+        },
+    }
+    output, meta = command(
+        "import json; print(json.dumps(" + repr(agy_payload) + "))",
+        adapter="agy-json",
+    ).generate("test")
+    assert output == "Agy generated text"
+    assert meta.actual_provider == "agy"
+    assert meta.adapter == "agy-json"
+    assert meta.request_id == "uuid-agy-1"
+    assert meta.inference_occurred is True
+    assert meta.usage["total_tokens"] == 37
+
+
+def test_prompt_mode_argv_passes_literal_prompt_with_devnull_stdin():
+    script = "import json,sys; print(json.dumps({'arg': sys.argv[1], 'stdin': sys.stdin.read()}))"
+    provider = CommandProvider(
+        CommandConfig(
+            (sys.executable, "-c", script, "-p={prompt}"),
+            True,
+            prompt_mode="argv",
+        )
+    )
+    prompt = "$(touch malicious); `uname`\nline2"
+    raw, meta = provider.generate(prompt)
+    decoded = json.loads(raw)
+    assert decoded["arg"] == f"-p={prompt}"
+    assert decoded["stdin"] == ""
+    assert meta.remote_observation == "OPERATOR_DECLARED"
+
+
+def test_prompt_mode_argv_read_from_json_config(tmp_path):
+    cfg = tmp_path / "agy.json"
+    script = (
+        "import json,sys; "
+        "print(json.dumps({'status':'SUCCESS','response':sys.argv[1],"
+        "'conversation_id':'conv-42','usage':{'input_tokens':3}}))"
+    )
+    cfg.write_text(
+        json.dumps(
+            {
+                "argv": [sys.executable, "-c", script, "{prompt}"],
+                "remote": True,
+                "adapter": "agy-json",
+                "prompt_mode": "argv",
+            }
+        )
+    )
+    output, meta = CommandProvider(CommandConfig.read(cfg)).generate("hello world")
+    assert output == "hello world"
+    assert meta.actual_provider == "agy"
+    assert meta.request_id == "conv-42"
+    assert meta.usage == {"input_tokens": 3}
+
+
+def test_prompt_mode_argv_validation_and_launch_errors(monkeypatch):
+    with pytest.raises(ProviderError, match="prompt_mode"):
+        CommandConfig((sys.executable, "-c", "pass"), True, prompt_mode="bogus")
+    with pytest.raises(ProviderError, match="prompt"):
+        CommandConfig((sys.executable, "-c", "pass"), True, prompt_mode="argv")
+    with pytest.raises(ProviderError, match="prompt"):
+        CommandConfig(("{prompt}", "-c", "pass"), True, prompt_mode="argv")
+
+    provider = CommandProvider(
+        CommandConfig((sys.executable, "-c", "pass", "{prompt}"), True, prompt_mode="argv")
+    )
+    with pytest.raises(ProviderError, match="null byte"):
+        provider.generate("bad\0prompt")
+    with pytest.raises(ProviderError, match="local inference"):
+        provider.generate("--local")
+
+    def fail_e2big(*args, **kwargs):
+        raise OSError(errno.E2BIG, "Argument list too long")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_e2big)
+    with pytest.raises(ProviderError, match="argument list too long") as caught:
+        provider.generate("large prompt")
+    assert caught.value.execution["parse_status"] == "FAILED"
+    assert caught.value.execution["raw_output_received"] is False
+    assert caught.value.failure["category"] == "PROCESS_FAILURE"

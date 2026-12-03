@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from howl_provider_core import CommandConfig, CommandProvider, ProviderError
+from howl_provider_core import CommandConfig, CommandProvider, ProviderError, classify_failure
 
 
 def command(code, **kwargs):
@@ -90,6 +90,16 @@ def test_timeout_and_cancel_envelopes(cancel):
                 "usageMetadata": {"promptTokenCount": 12},
             },
         ),
+        (
+            "agy-json",
+            {
+                "status": "SUCCESS",
+                "model": "fixture",
+                "conversation_id": "conv-123",
+                "usage": {"input_tokens": 12},
+                "response": None,
+            },
+        ),
     ],
 )
 def test_invalid_nested_adapter_shape_preserves_usage(adapter, payload):
@@ -103,12 +113,16 @@ def test_invalid_nested_adapter_shape_preserves_usage(adapter, payload):
     assert caught.value.execution["parse_status"] == "FAILED"
 
 
-@pytest.mark.parametrize("adapter", ["text", "json", "claude-json", "openai-json", "gemini-json"])
+@pytest.mark.parametrize(
+    "adapter", ["text", "json", "claude-json", "openai-json", "gemini-json", "agy-json"]
+)
 def test_unknown_credentials_do_not_escape_command_results(adapter, caplog, capsys):
     echo = "token: bearer syntheticPrivate456 ghp_abcdefghijkl-mnopqrstuvwxyz"
     payload = {
         "text": echo,
         "result": echo,
+        "response": echo,
+        "status": "SUCCESS",
         "model": "token: bearer syntheticMetadata456",
         "candidates": [{"content": {"parts": [{"text": echo}]}}],
         "choices": [{"message": {"content": echo}}],
@@ -164,3 +178,61 @@ def test_known_literal_does_not_corrupt_json_numbers(monkeypatch):
     ).generate("fixture")
     assert output == "ordinary"
     assert execution.usage == {"output_tokens": 123456}
+
+
+@pytest.mark.parametrize(
+    "text,exit_code,expected_category,expected_retryable",
+    [
+        (
+            (
+                "Error: unknown flag: --print-timeout\n"
+                "Usage of agy:\n"
+                "  --print-timeout  Optional time limit for print mode\n"
+            ),
+            2,
+            "PROCESS_FAILURE",
+            False,
+        ),
+        (
+            "Usage:\n  cli [OPTIONS]\n  --timeout SECONDS  Command timeout\n",
+            2,
+            "PROCESS_FAILURE",
+            False,
+        ),
+        (
+            "flag provided but not defined: --print-timeout",
+            1,
+            "PROCESS_FAILURE",
+            False,
+        ),
+        ("HTTP 14290 connection refused", 1, "PROCESS_FAILURE", False),
+        ("command timed out after 30s", 1, "TIMEOUT", True),
+        ("upstream request timed out", 2, "TIMEOUT", True),
+        ("ReadTimeoutError: Upstream read timeout", 1, "TIMEOUT", True),
+    ],
+)
+def test_failure_classification_avoids_cli_flag_false_positives(
+    text, exit_code, expected_category, expected_retryable
+):
+    failure = classify_failure(text, exit_code=exit_code)
+    assert failure["category"] == expected_category
+    assert failure["retryable"] is expected_retryable
+
+
+def test_agy_json_adapter_error_redacts_body_and_preserves_usage():
+    payload = {
+        "status": "ERROR",
+        "conversation_id": "conv-err-1",
+        "error": "rate limit api_key=secret-value",
+        "usage": {"input_tokens": 4},
+    }
+    with pytest.raises(ProviderError, match="Agy CLI error") as caught:
+        command(
+            "import json; print(json.dumps(" + repr(payload) + "))", adapter="agy-json"
+        ).generate("fixture")
+    error = caught.value
+    assert error.failure["category"] == "RATE_LIMIT"
+    assert error.execution["actual_provider"] == "agy"
+    assert error.execution["request_id"] == "conv-err-1"
+    assert error.execution["usage"] == {"input_tokens": 4}
+    assert "secret-value" not in str(error)

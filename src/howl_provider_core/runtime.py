@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import ipaddress
 import json
@@ -33,47 +34,83 @@ class ProviderError(ValueError):
         self.execution = execution
 
 
+_TIMED_OUT_RE = re.compile(r"(?<![-_a-z0-9])timed out(?![-_a-z0-9])")
+_CLI_USAGE_RE = re.compile(
+    r"(?:^|\n)\s*(?:usage|flags|options):|\busage of\b"
+    r"|\b(?:unknown|unrecognized|invalid) (?:flag|option|argument)s?\b"
+    r"|\bfor more information\b|\btry ['\"][^'\"]*--help\b"
+)
+_FAILURE_RULES = (
+    (
+        "SESSION_LIMIT",
+        re.compile(r"(?<![-_a-z0-9])session (?:limit|quota)s?"),
+        "HUMAN_ACTION",
+        "session limit reached",
+    ),
+    (
+        "RATE_LIMIT",
+        re.compile(r"(?<![-_a-z0-9])(?:rate limit[a-z]*|429(?![-_a-z0-9]))"),
+        "RETRYABLE",
+        "rate limit reached",
+    ),
+    (
+        "AUTHENTICATION",
+        re.compile(r"(?<![-_a-z0-9])(?:api keys?|unauthorized|authentication|401(?![-_a-z0-9]))"),
+        "NON_RETRYABLE",
+        "authentication failed",
+    ),
+    (
+        "CONTEXT_LIMIT",
+        re.compile(r"(?<![-_a-z0-9])(?:context limit|context length|token limit)s?"),
+        "NON_RETRYABLE",
+        "context limit reached",
+    ),
+    (
+        "TIMEOUT",
+        re.compile(r"(?<![-_a-z0-9])(?:timed out|timeout(?:error)?s?)(?![-_a-z0-9])"),
+        "RETRYABLE",
+        "command timed out",
+    ),
+    (
+        "CANCELLED",
+        re.compile(r"(?<![-_a-z0-9])cancell?ed(?![-_a-z0-9])"),
+        "NON_RETRYABLE",
+        "command cancelled",
+    ),
+    (
+        "PROVIDER_UNAVAILABLE",
+        re.compile(r"(?<![-_a-z0-9])(?:unavailable|503(?![-_a-z0-9])|overloaded)"),
+        "RETRYABLE",
+        "provider unavailable",
+    ),
+    (
+        "MALFORMED_RESPONSE",
+        re.compile(r"(?<![-_a-z0-9])(?:malformed|empty output|utf-8)"),
+        "REPAIRABLE",
+        "malformed provider response",
+    ),
+    (
+        "BUDGET_EXHAUSTED",
+        re.compile(r"(?<![-_a-z0-9])budget_exhausted(?![-_a-z0-9])"),
+        "NON_RETRYABLE",
+        "BUDGET_EXHAUSTED",
+    ),
+)
+
+
 def classify_failure(text: str, *, exit_code=None) -> dict:
     """Classify bounded transient input, retaining only allowlisted static messages."""
     lower = text[:65536].lower()
-    rules = (
-        (
-            "SESSION_LIMIT",
-            ("session limit", "session quota"),
-            "HUMAN_ACTION",
-            "session limit reached",
-        ),
-        ("RATE_LIMIT", ("rate limit", "429"), "RETRYABLE", "rate limit reached"),
-        (
-            "AUTHENTICATION",
-            ("api key", "unauthorized", "authentication", "401"),
-            "NON_RETRYABLE",
-            "authentication failed",
-        ),
-        (
-            "CONTEXT_LIMIT",
-            ("context limit", "context length", "token limit"),
-            "NON_RETRYABLE",
-            "context limit reached",
-        ),
-        ("TIMEOUT", ("timed out", "timeout"), "RETRYABLE", "command timed out"),
-        ("CANCELLED", ("cancelled", "canceled"), "NON_RETRYABLE", "command cancelled"),
-        (
-            "PROVIDER_UNAVAILABLE",
-            ("unavailable", "503", "overloaded"),
-            "RETRYABLE",
-            "provider unavailable",
-        ),
-        (
-            "MALFORMED_RESPONSE",
-            ("malformed", "empty output", "utf-8"),
-            "REPAIRABLE",
-            "malformed provider response",
-        ),
-        ("BUDGET_EXHAUSTED", ("budget_exhausted",), "NON_RETRYABLE", "BUDGET_EXHAUSTED"),
-    )
-    for category, markers, recovery, message in rules:
-        if any(marker in lower for marker in markers):
+    if exit_code == 2 and _CLI_USAGE_RE.search(lower) and not _TIMED_OUT_RE.search(lower):
+        return {
+            "category": "PROCESS_FAILURE",
+            "recovery": "NON_RETRYABLE",
+            "retryable": False,
+            "exit_code": exit_code,
+            "sanitized_message": "provider process failed",
+        }
+    for category, pattern, recovery, message in _FAILURE_RULES:
+        if pattern.search(lower):
             break
     else:
         category, recovery, message = "PROCESS_FAILURE", "NON_RETRYABLE", "provider process failed"
@@ -94,9 +131,12 @@ def reported_metadata(raw: str, adapter: str) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
-    provider = {"claude-json": "claude", "openai-json": "openai", "gemini-json": "gemini"}.get(
-        adapter
-    ) or data.get("provider")
+    provider = {
+        "claude-json": "claude",
+        "openai-json": "openai",
+        "gemini-json": "gemini",
+        "agy-json": "agy",
+    }.get(adapter) or data.get("provider")
     model = data.get("model") or data.get("modelVersion")
     if adapter == "claude-json" and isinstance(data.get("modelUsage"), dict):
         model = next(iter(data["modelUsage"]), model)
@@ -120,7 +160,12 @@ def reported_metadata(raw: str, adapter: str) -> dict:
         return value
 
     cost = data.get("total_cost_usd", data.get("cost"))
-    request_id = data.get("session_id") or data.get("id") or data.get("request_id")
+    request_id = (
+        data.get("session_id")
+        or data.get("conversation_id")
+        or data.get("id")
+        or data.get("request_id")
+    )
     inference = data.get("inference_occurred")
     if (
         inference is None
@@ -436,6 +481,46 @@ class GeminiJSONAdapter(CLIResultAdapter):
             raise ProviderError("malformed Gemini JSON response") from None
 
 
+class AgyJSONAdapter(CLIResultAdapter):
+    """Decodes Antigravity CLI (`agy --output-format json`) responses."""
+
+    def decode(self, raw_output: str) -> tuple[str, dict]:
+        try:
+            data = json.loads(raw_output)
+            if not isinstance(data, dict):
+                raise TypeError()
+            status = data.get("status")
+            if data.get("error") is not None or (
+                isinstance(status, str) and status.upper() not in {"SUCCESS", "OK"}
+            ):
+                failure = classify_failure(str(data.get("error") or status or ""))
+                raise ProviderError(
+                    "Agy CLI error: " + failure["sanitized_message"], failure=failure
+                )
+            text = data.get("response")
+            if text is None:
+                text = data.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError()
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+            cost = data.get("total_cost_usd", data.get("cost"))
+            if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float))):
+                cost = None
+            req_id = data.get("conversation_id") or data.get("request_id")
+            return text, {
+                "model": data.get("model"),
+                "provider": "agy",
+                "usage": usage,
+                "cost": float(cost) if cost is not None else None,
+                "request_id": str(req_id) if req_id else None,
+                "inference_occurred": True,
+            }
+        except ProviderError:
+            raise
+        except (ValueError, TypeError, AttributeError, IndexError, RecursionError):
+            raise ProviderError("malformed Agy JSON response") from None
+
+
 ADAPTERS: dict[str, type[CLIResultAdapter]] = {
     "text": RawTextAdapter,
     "raw-text": RawTextAdapter,
@@ -444,6 +529,7 @@ ADAPTERS: dict[str, type[CLIResultAdapter]] = {
     "claude-json": ClaudeJSONAdapter,
     "openai-json": OpenAIJSONAdapter,
     "gemini-json": GeminiJSONAdapter,
+    "agy-json": AgyJSONAdapter,
 }
 
 
@@ -481,6 +567,7 @@ class CommandConfig:
     model: str | None = None
     output_format: str = "text"
     adapter: str | None = None
+    prompt_mode: str = "stdin"
 
     def __post_init__(self):
         if not self.argv or any(not isinstance(arg, str) or "\0" in arg for arg in self.argv):
@@ -492,6 +579,12 @@ class CommandConfig:
         fmt = self.adapter or self.output_format
         if fmt not in ADAPTERS:
             raise ProviderError("command output_format / adapter must be a supported format")
+        if self.prompt_mode not in {"stdin", "argv"}:
+            raise ProviderError("command prompt_mode must be 'stdin' or 'argv'")
+        if self.prompt_mode == "argv" and (
+            "{prompt}" in self.argv[0] or not any("{prompt}" in arg for arg in self.argv[1:])
+        ):
+            raise ProviderError("command argv prompt_mode requires {prompt} in an argument")
         name = Path(self.argv[0]).name.lower()
         if name in {
             "sh",
@@ -550,7 +643,13 @@ class CommandProvider:
         if executable is None:
             raise ProviderError("command executable unavailable")
         resolved = str(Path(executable).resolve())
-        CommandConfig((resolved, *config.argv[1:]), True)
+        CommandConfig(
+            (resolved, *config.argv[1:]),
+            True,
+            output_format=config.output_format,
+            adapter=config.adapter,
+            prompt_mode=config.prompt_mode,
+        )
         self.argv = (resolved, *config.argv[1:])
 
     @staticmethod
@@ -580,6 +679,16 @@ class CommandProvider:
         config = self.config
         if len(prompt.encode()) > 2 * 1024 * 1024:
             raise ProviderError("command prompt exceeds 2 MiB")
+        if config.prompt_mode == "argv":
+            if "\0" in prompt:
+                raise ProviderError("command prompt contains null byte")
+            argv = tuple(arg.replace("{prompt}", prompt) for arg in self.argv)
+            if any(arg in {"--oss", "--local", "--offline"} for arg in argv[1:]):
+                raise ProviderError("local inference command option forbidden")
+            stdin_mode = subprocess.DEVNULL
+        else:
+            argv = self.argv
+            stdin_mode = subprocess.PIPE
         self.policy.check_provider("command")
         allowed = {"PATH", "HOME", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR"}
         allowed.update(config.env_allowlist)
@@ -588,78 +697,90 @@ class CommandProvider:
         environment["HOWL_FORBID_LOCAL_INFERENCE"] = "1"
         started = time.monotonic()
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
-        with (
-            tempfile.TemporaryDirectory(prefix="howl-provider-") as workdir,
-            subprocess.Popen(
-                self.argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=environment,
-                cwd=workdir,
-                shell=False,
-                start_new_session=os.name == "posix",
-            ) as process,
-        ):
+        with tempfile.TemporaryDirectory(prefix="howl-provider-") as workdir:
             try:
-                with selectors.DefaultSelector() as selector:
-                    for name in buffers:
-                        stream = getattr(process, name)
-                        os.set_blocking(stream.fileno(), False)
-                        selector.register(stream, selectors.EVENT_READ, name)
-                    os.set_blocking(process.stdin.fileno(), False)
-                    selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
-                    pending = memoryview(prompt.encode())
-                    while selector.get_map():
-                        if cancel and cancel.is_set():
-                            raise ProviderError("command cancelled")
-                        if time.monotonic() - started >= config.timeout_seconds:
-                            raise ProviderError("command timed out")
-                        for key, _ in selector.select(timeout=0.05):
-                            if key.data == "stdin":
-                                try:
-                                    count = os.write(key.fd, pending[:65536]) if pending else 0
-                                    pending = pending[count:]
-                                except BrokenPipeError:
-                                    pending = memoryview(b"")
-                                if not pending:
-                                    selector.unregister(key.fileobj)
-                                    key.fileobj.close()
-                            else:
-                                chunk = os.read(key.fd, 65536)
-                                if not chunk:
-                                    selector.unregister(key.fileobj)
-                                    continue
-                                buffers[key.data].extend(chunk)
-                                if len(buffers[key.data]) > config.max_output_bytes:
-                                    raise ProviderError("command output limit exceeded")
-                    while process.poll() is None:
-                        if cancel and cancel.is_set():
-                            raise ProviderError("command cancelled")
-                        remaining = config.timeout_seconds - (time.monotonic() - started)
-                        if remaining <= 0:
-                            raise ProviderError("command timed out")
-                        try:
-                            process.wait(timeout=min(0.05, remaining))
-                        except subprocess.TimeoutExpired:
-                            pass
-                if process.returncode != 0:
-                    failure = classify_failure(
-                        buffers["stdout"].decode("utf-8", errors="replace")
-                        + buffers["stderr"].decode("utf-8", errors="replace"),
-                        exit_code=process.returncode,
-                    )
-                    raise ProviderError(
-                        f"command failed with exit code {process.returncode}: "
-                        + failure["sanitized_message"],
-                        failure=failure,
-                    )
                 try:
-                    output = buffers["stdout"].decode("utf-8")
-                except UnicodeDecodeError:
-                    raise ProviderError("command output is not UTF-8") from None
-                if not output.strip():
-                    raise ProviderError("command returned empty output")
+                    process = subprocess.Popen(
+                        argv,
+                        stdin=stdin_mode,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=environment,
+                        cwd=workdir,
+                        shell=False,
+                        start_new_session=os.name == "posix",
+                    )
+                except OSError as error:
+                    raise ProviderError(
+                        "command launch failed: argument list too long"
+                        if getattr(error, "errno", None) == errno.E2BIG
+                        else "command launch failed"
+                    ) from None
+                with process:
+                    try:
+                        with selectors.DefaultSelector() as selector:
+                            for name in buffers:
+                                stream = getattr(process, name)
+                                os.set_blocking(stream.fileno(), False)
+                                selector.register(stream, selectors.EVENT_READ, name)
+                            if stdin_mode == subprocess.PIPE:
+                                os.set_blocking(process.stdin.fileno(), False)
+                                selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+                                pending = memoryview(prompt.encode())
+                            while selector.get_map():
+                                if cancel and cancel.is_set():
+                                    raise ProviderError("command cancelled")
+                                if time.monotonic() - started >= config.timeout_seconds:
+                                    raise ProviderError("command timed out")
+                                for key, _ in selector.select(timeout=0.05):
+                                    if key.data == "stdin":
+                                        try:
+                                            count = (
+                                                os.write(key.fd, pending[:65536]) if pending else 0
+                                            )
+                                            pending = pending[count:]
+                                        except BrokenPipeError:
+                                            pending = memoryview(b"")
+                                        if not pending:
+                                            selector.unregister(key.fileobj)
+                                            key.fileobj.close()
+                                    else:
+                                        chunk = os.read(key.fd, 65536)
+                                        if not chunk:
+                                            selector.unregister(key.fileobj)
+                                            continue
+                                        buffers[key.data].extend(chunk)
+                                        if len(buffers[key.data]) > config.max_output_bytes:
+                                            raise ProviderError("command output limit exceeded")
+                            while process.poll() is None:
+                                if cancel and cancel.is_set():
+                                    raise ProviderError("command cancelled")
+                                remaining = config.timeout_seconds - (time.monotonic() - started)
+                                if remaining <= 0:
+                                    raise ProviderError("command timed out")
+                                try:
+                                    process.wait(timeout=min(0.05, remaining))
+                                except subprocess.TimeoutExpired:
+                                    pass
+                        if process.returncode != 0:
+                            failure = classify_failure(
+                                buffers["stdout"].decode("utf-8", errors="replace")
+                                + buffers["stderr"].decode("utf-8", errors="replace"),
+                                exit_code=process.returncode,
+                            )
+                            raise ProviderError(
+                                f"command failed with exit code {process.returncode}: "
+                                + failure["sanitized_message"],
+                                failure=failure,
+                            )
+                        try:
+                            output = buffers["stdout"].decode("utf-8")
+                        except UnicodeDecodeError:
+                            raise ProviderError("command output is not UTF-8") from None
+                        if not output.strip():
+                            raise ProviderError("command returned empty output")
+                    finally:
+                        self._terminate(process)
             except ProviderError as error:
                 meta = scrub(
                     reported_metadata(
@@ -689,8 +810,6 @@ class CommandProvider:
                     provider=error.execution["actual_provider"], model=error.execution["model"]
                 )
                 raise
-            finally:
-                self._terminate(process)
         # Decode before scrubbing: raw replacement can invalidate JSON tokens.
         adapter_name = config.adapter or config.output_format
         adapter_cls = ADAPTERS[adapter_name]

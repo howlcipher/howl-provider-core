@@ -7,6 +7,13 @@ Honor the ecosystem's `FORBID_LOCAL_INFERENCE` environment variable alongside
 an invalid generic value fails closed. Regression tests exercise both aliases
 without dispatching inference.
 
+Add optional `CommandConfig.prompt_mode` (`"stdin"` default, or `"argv"` with `{prompt}`
+substitution, `DEVNULL` stdin, NUL/local-flag validation, and `OSError`/`E2BIG` handling)
+and the `"agy-json"` `AgyJSONAdapter` for `agy --output-format json`. Tighten
+`classify_failure()` against CLI usage/help flag substrings (such as `exit_code == 2`
+output mentioning `--print-timeout`) so immediate CLI usage errors remain
+`PROCESS_FAILURE` (`NON_RETRYABLE`) instead of false-positive `TIMEOUT`.
+
 ## 0.2.1
 
 Mission 007 F2: restore optional bearer prefixes for all credential assignments

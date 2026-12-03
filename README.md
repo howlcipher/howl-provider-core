@@ -28,11 +28,15 @@ for the particular CLI. The remote flag is labeled `OPERATOR_DECLARED`.
   "timeout_seconds": 120,
   "max_output_bytes": 2097152,
   "env_allowlist": [],
-  "output_format": "text"
+  "output_format": "text",
+  "prompt_mode": "stdin"
 }
 ```
 
-Prompts use stdin. Execution uses a private temporary cwd and a minimal environment
+Prompts use `stdin` by default (`"prompt_mode": "stdin"`), or argument substitution when
+configured with `"prompt_mode": "argv"` (requiring `{prompt}` inside an element of
+`argv[1:]`, passing `stdin=DEVNULL`, and rejecting embedded NUL bytes or synthesized local
+flags). Execution uses a private temporary cwd and a minimal environment
 (PATH, HOME, LANG, SSL certificate paths, explicitly allowed authentication variables).
 The restrictive policy reaches child Howl components. stdout/stderr are independently
 bounded; stderr bodies and environment values are never logged. Credential values
@@ -67,10 +71,11 @@ cancellation tests require child readiness markers and check process cleanup.
 ## Structured adapters and failures
 
 `adapter` (or `output_format`) accepts `text`/`raw-text`, `json`/`generic-json`,
-`claude-json`, `openai-json`, and `gemini-json`. Use the CLI's matching JSON output
-flag. `openai-json` decodes a single OpenAI completion object or `{text: ...}`;
+`claude-json`, `openai-json`, `gemini-json`, and `agy-json`. Use the CLI's matching JSON
+output flag. `openai-json` decodes a single OpenAI completion object or `{text: ...}`;
 it does not decode Codex JSONL event streams. `claude-json` reads `modelUsage`,
-`usage`, `total_cost_usd`, and session identity. Configured model labels are
+`usage`, `total_cost_usd`, and session identity. `agy-json` reads `response`/`text`,
+`status`, `usage`, and `conversation_id`. Configured model labels are
 requested identity; missing observed model remains unknown. Generic JSON can
 supply `cost` and `request_id`; no pricing estimate is made.
 
