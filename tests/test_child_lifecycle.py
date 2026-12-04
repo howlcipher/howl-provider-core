@@ -40,7 +40,11 @@ def pid_file(tmp_path):
     yield path
     if not path.exists():
         return
-    for pid in (int(p) for p in path.read_text().split()):
+    for raw in path.read_text().split():
+        try:
+            pid = int(raw)
+        except ValueError:  # half-written by the worker
+            continue
         try:  # only kill processes that belong to this test (tmp_path in their cmdline)
             cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
         except OSError:
@@ -171,3 +175,17 @@ def test_limit_errors_state_their_ranges():
         CommandConfig(("true",), True, timeout_seconds=3601)
     with pytest.raises(ProviderError, match=r"max_output_bytes must be > 0 and <= 2097152"):
         CommandConfig(("true",), True, max_output_bytes=0)
+
+
+@linux_only
+def test_a_stray_death_signal_is_ignored_while_the_host_lives(tmp_path):
+    script = textwrap.dedent(
+        """
+        import os, signal, time
+        os.kill(os.getppid(), signal.SIGUSR1)  # the parent here is the reaper
+        time.sleep(0.2)
+        print("survived")
+        """
+    )
+    text, _ = CommandProvider(CommandConfig((sys.executable, "-c", script), True)).generate("x")
+    assert "survived" in text

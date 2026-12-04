@@ -32,6 +32,15 @@ def _kill_group(*_args: object) -> None:
         os._exit(137)
 
 
+_PARENT = 0
+
+
+def _on_death_signal(*_args: object) -> None:
+    # Act only if the parent really died; a stray SIGUSR1 from a same-uid process is ignored.
+    if os.getppid() != _PARENT:
+        _kill_group()
+
+
 def _ignore(*_args: object) -> None:
     # A Python handler (not SIG_IGN) so the exec'd command gets default dispositions back.
     return None
@@ -42,8 +51,9 @@ def main(argv: list[str]) -> int:
         argv = argv[1:]
     if not argv:
         return 2
-    parent = os.getppid()
-    signal.signal(DEATH_SIGNAL, _kill_group)
+    global _PARENT
+    parent = _PARENT = os.getppid()
+    signal.signal(DEATH_SIGNAL, _on_death_signal)
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, _ignore)
     try:
