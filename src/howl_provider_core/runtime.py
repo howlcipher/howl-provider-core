@@ -567,6 +567,16 @@ REAPER = Path(__file__).with_name("reaper.py")
 USE_REAPER = sys.platform.startswith("linux")
 
 
+def reaper_available() -> bool:
+    """The reaper needs a real interpreter and file; otherwise commands launch directly."""
+    return (
+        USE_REAPER
+        and bool(sys.executable)
+        and not getattr(sys, "frozen", False)
+        and REAPER.is_file()
+    )
+
+
 @dataclass(frozen=True)
 class CommandConfig:
     argv: tuple[str, ...]
@@ -719,7 +729,9 @@ class CommandProvider:
             try:
                 try:
                     launch = (
-                        (sys.executable, "-I", str(REAPER), "--", *argv) if USE_REAPER else argv
+                        (sys.executable, "-I", str(REAPER), "--", *argv)
+                        if reaper_available()
+                        else argv
                     )
                     process = subprocess.Popen(
                         launch,

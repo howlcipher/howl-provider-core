@@ -96,10 +96,16 @@ and exhausted budgets require an explicit next action. Command providers do not
 apply sampling parameters; a profile model label is not evidence of model selection.
 Timeout remains 120 seconds, configurable per reviewed profile up to 3600 seconds
 (high-effort reasoning models can exceed 600); limit errors state the allowed range.
-On Linux each command runs under a small reaper (`reaper.py`) that uses
-`PR_SET_PDEATHSIG`: if the provider host is killed outright (SIGKILL, OOM killer), the
-command's whole process group, grandchildren included, is killed instead of orphaned.
-On other platforms only ordinary timeout and cancellation cleanup applies.
+On Linux each command runs under a small reaper (`reaper.py`, about 45 ms of startup per
+call) that uses `PR_SET_PDEATHSIG`: if the provider host is killed outright (SIGKILL, OOM
+killer), the command's whole process group, grandchildren included, is killed instead of
+orphaned. Timeout and cancellation are unchanged: the group gets SIGTERM, the command keeps
+its one-second grace period, then SIGKILL. Stdio passes through. A command killed by signal N
+reports exit code `128 + N` (137 for SIGKILL) rather than `-N`, and a command that cannot be
+executed reports exit code 127. Without a usable interpreter (empty `sys.executable`, a frozen
+application, or a missing `reaper.py`) and on other platforms, commands launch directly with
+only ordinary timeout and cancellation cleanup. Callers with their own deadlines (HowlDream
+budgets are capped at 600 seconds) should record the profile timeout actually in effect.
 
 Invalid nested completion shapes are reported as malformed responses while retaining known usage.
 
