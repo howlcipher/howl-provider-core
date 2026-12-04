@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -557,6 +558,15 @@ class CallBudget:
             self.events.append({"call": self.calls, "provider": provider, "status": "STARTED"})
 
 
+#: Per-call limits for operator-reviewed command profiles. One hour accommodates high-effort
+#: reasoning models; the profile, not an artifact, sets the actual timeout.
+MAX_COMMAND_TIMEOUT_SECONDS = 3600
+MAX_COMMAND_OUTPUT_BYTES = 2 * 1024 * 1024
+#: Linux reaper that kills the child's process group if this process dies abruptly.
+REAPER = Path(__file__).with_name("reaper.py")
+USE_REAPER = sys.platform.startswith("linux")
+
+
 @dataclass(frozen=True)
 class CommandConfig:
     argv: tuple[str, ...]
@@ -574,8 +584,16 @@ class CommandConfig:
             raise ProviderError("command requires an explicit argv list")
         if self.remote is not True:
             raise ProviderError("command requires operator-declared remote execution")
-        if not 0 < self.timeout_seconds <= 600 or not 0 < self.max_output_bytes <= 2 * 1024 * 1024:
-            raise ProviderError("command timeout/output limit out of range")
+        if not 0 < self.timeout_seconds <= MAX_COMMAND_TIMEOUT_SECONDS:
+            raise ProviderError(
+                f"command timeout_seconds must be > 0 and <= {MAX_COMMAND_TIMEOUT_SECONDS} "
+                f"(got {self.timeout_seconds})"
+            )
+        if not 0 < self.max_output_bytes <= MAX_COMMAND_OUTPUT_BYTES:
+            raise ProviderError(
+                f"command max_output_bytes must be > 0 and <= {MAX_COMMAND_OUTPUT_BYTES} "
+                f"(got {self.max_output_bytes})"
+            )
         fmt = self.adapter or self.output_format
         if fmt not in ADAPTERS:
             raise ProviderError("command output_format / adapter must be a supported format")
@@ -700,8 +718,11 @@ class CommandProvider:
         with tempfile.TemporaryDirectory(prefix="howl-provider-") as workdir:
             try:
                 try:
+                    launch = (
+                        (sys.executable, "-I", str(REAPER), "--", *argv) if USE_REAPER else argv
+                    )
                     process = subprocess.Popen(
-                        argv,
+                        launch,
                         stdin=stdin_mode,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+No orphaned commands after a hard kill (Linux): commands run under a standard-library reaper
+that is signalled when the provider host dies and kills the command's process group,
+including grandchildren; exit status and stdio pass through unchanged. Found in HowlDream
+dogfooding, where a SIGKILLed harness left a `claude -p` call running. Per-call
+`timeout_seconds` may now be up to 3600 (was 600), and limit errors state the allowed range.
+Tests: `tests/test_child_lifecycle.py` (real SIGKILL of a host with a grandchild).
+
 Honor the ecosystem's `FORBID_LOCAL_INFERENCE` environment variable alongside
 `HOWL_FORBID_LOCAL_INFERENCE`. Either prohibition overrides explicit local opt-in;
 an invalid generic value fails closed. Regression tests exercise both aliases
