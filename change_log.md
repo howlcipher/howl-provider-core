@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0
+
 No orphaned commands after a hard kill (Linux): commands run under a standard-library reaper
 that is signalled (SIGUSR1, via PR_SET_PDEATHSIG) when the provider host dies and kills the
 command's process group, including grandchildren. Timeout and cancellation keep the
