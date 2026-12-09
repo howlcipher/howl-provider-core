@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `.howlproject` (`howl_provider_core`) marker for canonical `howl-workspace` registration and added a CI canonical placement guard checking `.howlproject` and ensuring no `ROADMAP.md` exists in the source repository.
+
 ## 0.3.0
 
 No orphaned commands after a hard kill (Linux): commands run under a standard-library reaper

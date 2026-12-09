@@ -12,6 +12,10 @@ jobs:
         python: ['3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
+      - name: Verify canonical HowlProject placement
+        run: |
+          test "$(cat .howlproject)" = "howl_provider_core"
+          test ! -e ROADMAP.md
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
