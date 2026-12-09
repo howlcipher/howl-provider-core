@@ -114,3 +114,11 @@ tokens and the historical Writer Google/Slack/JWT patterns. Command output is
 decoded before redaction; decoded completions and reported metadata are scrubbed
 before downstream consumers receive them. This is best effort, not proof that
 arbitrary text contains no secret.
+
+## Canonical Planning
+
+Canonical planning for `howl_provider_core` lives in `howl-workspace` under
+`projects/howl_provider_core/`. The `.howlproject` marker file
+(`howl_provider_core`) identifies this repository as the source checkout for
+that project. Contributors can inspect project status and plans via
+`howlproject discover` and `howlproject export`.
